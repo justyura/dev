@@ -121,7 +121,7 @@ class SearchWindow: NSPanel {
             url = URL(string: withScheme)
         } else {
             let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-            url = URL(string: "https://search.wtyura.com/go?q=\(encoded)")
+            url = URL(string: "https://kagi.com/search?q=\(encoded)")
         }
 
         if let url = url {
