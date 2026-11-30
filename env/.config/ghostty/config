@@ -1,0 +1,12 @@
+# Ghostty 配置源头；由 dev-env 复制到 ~/.config/ghostty/config。
+
+theme = TokyoNight Storm
+font-family = JetBrainsMono Nerd Font Mono
+font-size = 20
+
+window-padding-x = 12
+window-padding-y = 10
+window-save-state = always
+
+# 让 Option 键在终端里作为 Alt（例如按词移动光标）。
+macos-option-as-alt = true

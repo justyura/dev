@@ -25,5 +25,5 @@ tap "FelixKratz/formulae"
 brew "sketchybar"
 brew "choose-gui"
 brew "displayplacer"
-cask "kitty"
+cask "ghostty"
 BREW

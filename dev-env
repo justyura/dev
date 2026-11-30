@@ -27,7 +27,7 @@ fi
 # 所有机器都管的目录
 COMMON_CONFIG=(nvim tmux tmux-sessionizer)
 # 只有 desktop 才管：Mac 桌面这一套，以及 zsh
-DESKTOP_CONFIG=(scripts karabiner sketchybar skhd yabai)
+DESKTOP_CONFIG=(scripts ghostty karabiner sketchybar skhd yabai)
 DESKTOP_HOME_FILES=(.zshrc .zshenv .zprofile)
 
 dry=0
