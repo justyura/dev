@@ -12,9 +12,6 @@ vim.keymap.set("i", "vv", "<Esc>hea<Esc>byiwi★<Esc>emmGo<CR>★ <Esc>p<Esc>`ma
 vim.keymap.set("v", "vv", "<Esc>hea<Esc>byiwi★<Esc>emmGo<CR>★ <Esc>p<Esc>`m", { buffer = 0 })
 vim.keymap.set("n", "<leader>d", "I~~<Esc>A~~<Esc>", { buffer = 0 })
 
--- 渲染开关：写的时候关掉看原始语法，读的时候打开
-vim.keymap.set("n", "<leader>m", "<Cmd>RenderMarkdown toggle<CR>", { buffer = 0, desc = "Toggle markdown render" })
-
 -- list（墨水屏白板）：按白板渲染效果打印到打印机 / 在 Mac 上预览
 -- <leader>p 或 :ListPrint 保存并打印当前文件（先确认一次，回车即打印）；:ListPreview 预览不打印
 local function list_run(args, done_msg)

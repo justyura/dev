@@ -14,7 +14,12 @@ brew "fzf"
 brew "ripgrep"
 brew "tree-sitter"
 brew "jq"
+brew "zsh-autosuggestions"
+brew "zsh-syntax-highlighting"
+brew "zsh-completions"
 BREW
+# brew 的 share 目录默认组可写，zsh 认为不安全，会拒绝加载里面的补全（zsh-completions 的安装说明里就是这么修的）
+chmod go-w "$(brew --prefix)/share"
 
 [[ $DEV_PROFILE == desktop ]] || exit 0
 brew bundle --file=- <<'BREW'

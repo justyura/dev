@@ -42,8 +42,7 @@ end
 
 vim.pack.add({
   -- 被别的插件依赖的库：lazy.nvim 里写在 dependencies，这里要自己列出来
-  gh("nvim-lua/plenary.nvim"), -- telescope、todo-comments 用
-  gh("nvim-mini/mini.nvim"), -- render-markdown 用它的图标
+  gh("nvim-lua/plenary.nvim"), -- telescope 用
 
   -- 语法树
   { src = gh("nvim-treesitter/nvim-treesitter"), version = "main" },
@@ -54,12 +53,9 @@ vim.pack.add({
 
   -- 补全：blink 只在打了版本号 tag 的提交上才能下载预编译的模糊匹配库
   { src = gh("saghen/blink.cmp"), version = vim.version.range("1") },
-  gh("rafamadriz/friendly-snippets"), -- blink 发现它在 runtimepath 里就会自动读取
 
   -- 其他
   gh("windwp/nvim-autopairs"),
-  gh("folke/todo-comments.nvim"),
-  gh("MeanderingProgrammer/render-markdown.nvim"),
 })
 
 -- 第 2 步：每个插件的配置。顺序就是执行顺序
@@ -67,5 +63,3 @@ require("config.plugins.treesitter")
 require("config.plugins.telescope")
 require("config.plugins.blink")
 require("config.plugins.autopairs")
-require("config.plugins.todo")
-require("config.plugins.markdownrender")

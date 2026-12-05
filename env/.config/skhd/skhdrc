@@ -40,8 +40,8 @@ shift + alt - 0 : ~/.config/scripts/yabai/space_focus.sh 10 move
 alt - return : open -a Ghostty
 # 切到 iPad（Quick Connect）；karabiner 的 Option+I 规则配合发 Cmd+Space 让 iPad 拿到键盘焦点
 alt - i : $HOME/.local/bin/ipad-focus-kick --record; '/Users/yura/Applications/Quick Connect iPad.app/Contents/MacOS/QuickConnect' --toggle; ($HOME/.local/bin/ipad-focus-kick >/dev/null 2>&1 &)
-# search 打开搜索 URL，再把 Orion 带到前台。
-alt - o : ~/.config/scripts/search && open -a Orion
+# 搜索：在最近用过的 Orion 窗口里新开一个标签页，并切到那个窗口（都在 search 里做）。
+alt - o : ~/.config/scripts/search
 # Go 标准库文档
 alt - p : open -a Orion "https://pkg.go.dev/std"
 shift + alt - g : open -a Goodnotes

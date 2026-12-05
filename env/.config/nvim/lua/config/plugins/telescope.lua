@@ -32,7 +32,6 @@ map("<leader>fh", builtin.help_tags, "Telescope help tags")
 map("<leader>fo", builtin.oldfiles, "Recent files")
 map("<leader>fe", builtin.diagnostics, "Diagnostics")
 map("<leader>fc", builtin.git_commits, "Git commits")
-map("<leader>ft", "<cmd>Telescope todo-comments<cr>", "Telescope todo-comments")
 
 map("<leader>en", function()
   builtin.find_files({ cwd = vim.fn.stdpath("config") })
