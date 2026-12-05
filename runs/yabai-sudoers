@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# 让 yabai 能免密码加载「脚本扩展」（切桌面、移窗口要靠它）。
+#
+# 背景：/etc/sudoers.d/yabai 里的免密规则绑定了 yabai 程序的指纹（sha256）。
+# yabai 一升级指纹就变，规则失效，yabai 在后台加载脚本扩展时要密码、又没人输，就失败了。
+# 这个脚本检查规则还管不管用，不管用就按当前 yabai 的指纹重写（会问一次你的开机密码）。
+#
+# 用法：./run yabai        （brew upgrade 升级了 yabai 之后跑一次；yabai 加载失败时也会弹通知提醒）
+[[ $(uname -s) == Darwin ]] || exit 0
+set -euo pipefail
+cfg=${XDG_CONFIG_HOME:-$HOME/.config}/dev-env.local
+[[ -f $cfg ]] && source "$cfg"
+[[ ${DEV_PROFILE:-desktop} == desktop ]] || exit 0
+
+yabai=/opt/homebrew/bin/yabai
+[[ -x $yabai ]] || { echo "没装 yabai，跳过"; exit 0; }
+
+# 规则失效时 sudo 会报 "a password is required"。只认这一句：
+# 脚本扩展已经加载过时，yabai --load-sa 本身也会返回失败，但那不代表规则有问题。
+# -n：需要密码时直接失败，不弹提示。
+# 先拿到输出再判断，不用管道：上面开了 pipefail，sudo 失败会让整条管道算作失败，判断就反了。
+needs_password() {
+    local out
+    out=$(sudo -n "$yabai" --load-sa 2>&1) || true
+    [[ $out == *"password is required"* ]]
+}
+
+if ! needs_password; then
+    echo "yabai 免密规则有效，不用改。"
+    exit 0
+fi
+
+hash=$(shasum -a 256 "$yabai" | cut -d ' ' -f 1)
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+echo "$(whoami) ALL=(root) NOPASSWD: sha256:$hash $yabai --load-sa" >"$tmp"
+
+# sudoers 写错会导致 sudo 整个不能用，所以先检查语法，通过了才装进去
+/usr/sbin/visudo -cf "$tmp" >/dev/null
+echo "yabai 升级过，免密规则失效了，需要更新。下面会问你的开机密码："
+sudo install -m 0440 -o root -g wheel "$tmp" /private/etc/sudoers.d/yabai
+
+if needs_password; then
+    echo "更新后还是要密码，没成功。把上面的输出保存下来排查。" >&2
+    exit 1
+fi
+echo "已更新，脚本扩展已加载。"
