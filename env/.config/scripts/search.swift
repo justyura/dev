@@ -36,6 +36,40 @@ class RoundedView: NSView {
     }
 }
 
+// 在 Orion 里新开一个标签页并切到它。
+// 不用 NSWorkspace.open：Orion 处于原生全屏时，外部打开的链接会落在后台标签页，看不到结果；
+// 这里只开标签页、不激活，切过去交给 skhdrc 里随后的 open -a Orion。失败时退回 NSWorkspace.open。
+func openInOrion(_ url: URL) {
+    // 超时和回退都在脚本内部：8 秒没完成、权限被拒、Orion 无响应，都退回系统默认方式打开。
+    let script = """
+    on run argv
+        set u to item 1 of argv
+        try
+            with timeout of 8 seconds
+                tell application "Orion"
+                    if (count of windows) = 0 then
+                        make new document with properties {URL:u}
+                    else
+                        tell window 1 to set current tab to (make new tab with properties {URL:u})
+                    end if
+                end tell
+            end timeout
+        on error
+            do shell script "open " & quoted form of u
+        end try
+    end run
+    """
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    task.arguments = ["-e", script, url.absoluteString]
+    task.standardOutput = FileHandle.nullDevice
+    task.standardError = FileHandle.nullDevice
+    // 不等待：osascript 独立跑完，search 立即退出并释放 search.lock。
+    // 之前同步 waitUntilExit 时，权限弹窗（可能显示在别的 Space 上）或 Orion 无响应会让
+    // search 永久卡住；它持有的锁又使之后每次 ⌥O 都直接退出，表现为搜索彻底卡死。
+    try? task.run()
+}
+
 class SearchWindow: NSPanel {
     let searchField = SearchField()
 
@@ -49,6 +83,9 @@ class SearchWindow: NSPanel {
 
         isFloatingPanel = true
         level = .mainMenu + 1
+        // 在当前 Space 弹出，包括别的应用的原生全屏 Space（Ghostty / Orion / Things 都是全屏）。
+        // 不设的话，从全屏应用里按 ⌥O，搜索框不会出现在当前屏幕上。
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -125,7 +162,8 @@ class SearchWindow: NSPanel {
         }
 
         if let url = url {
-            NSWorkspace.shared.open(url)
+            orderOut(nil) // 先收起搜索框，打开标签页要零点几秒
+            openInOrion(url)
         }
         (NSApp.delegate as? AppDelegate)?.finish(code: 0)
     }

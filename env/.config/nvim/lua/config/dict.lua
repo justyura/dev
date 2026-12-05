@@ -25,4 +25,3 @@ end
 
 vim.keymap.set("n", "<Leader>d", dict_lookup, { desc = "Dictionary lookup" })
 
-return {}

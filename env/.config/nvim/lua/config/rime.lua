@@ -185,18 +185,9 @@ function M.setup()
   -- rime-ls 的中英开关：⌃g（插入模式的 ⌃g 在 blink 的 keymap 里处理，这样和补全菜单不打架）
   vim.keymap.set("n", "<C-g>", M.toggle, { desc = "rime-ls 中英切换" })
 
-  vim.api.nvim_create_autocmd("User", {
-    pattern = "LazyLoad",
-    callback = function(ev)
-      if ev.data == "blink.cmp" then
-        setup_number_commit()
-      end
-    end,
-  })
-  -- blink 可能已经加载
-  if package.loaded["blink.cmp"] then
-    setup_number_commit()
-  end
+  -- blink 在 plugins/init.lua 里已经加载并 setup 过了（init.lua 里 rime 排在插件后面），
+  -- 所以直接挂钩子就行。以前用 lazy.nvim 时 blink 是延迟加载的，要等它的 LazyLoad 事件。
+  setup_number_commit()
 end
 
 return M

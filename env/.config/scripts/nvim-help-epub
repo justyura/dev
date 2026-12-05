@@ -1,0 +1,856 @@
+#!/usr/bin/env python3
+"""nvim-help-epub：把 Neovim 自带的全部 :help 文档翻成中文，打包成一本 EPUB，放到 Kindle 上读。
+
+用法：
+  nvim-help-epub                     翻译全部文档（有缓存的不再翻），生成 EPUB
+  nvim-help-epub -o ~/x.epub         指定输出文件
+  nvim-help-epub --files lua.txt     只做几个文件（调试用）
+  nvim-help-epub --dump lua.txt      打印这个文件切出来的块，看切得对不对（不翻译）
+  nvim-help-epub --no-translate      不调用模型，只用缓存里已有的译文
+
+流程：
+  1. 切块：每个 .txt 按 :help 的写法切成 标题 / 段落 / 条目表 / 代码块 / 分隔线。
+     原文里的换行只是为了不超过 78 列，同一段的几行要接回去，整段一起翻译，Kindle 上按屏幕宽度重新排。
+  2. 翻译：所有要翻的文字去重，分批同时发给本机 Magpie 网关（Command Code 的 DeepSeek Flash，
+     走 /v1/responses、reasoning.effort = none，不思考）。译文按原文的 sha256 存进缓存，
+     中途断了再跑一次只翻剩下的。
+  3. 打包：每个文件一章，|标签| 变成跳到对应章节对应位置的链接，代码块原样保留。
+"""
+
+import argparse
+import concurrent.futures as cf
+import datetime
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+import zipfile
+
+MAGPIE = os.environ.get("MAGPIE_URL", "http://127.0.0.1:3425").rstrip("/") + "/v1/responses"
+KEY = os.environ.get("MAGPIE_KEY", "magpie")
+MODEL = os.environ.get("NVIM_HELP_MODEL", "commandcode/deepseek/deepseek-v4.1-flash-fast")
+CACHE = os.path.expanduser("~/.cache/nvim-help-epub/translations.jsonl")
+# 只用 Command Code 的额度。两个坑：
+# 1. Command Code 前面的 Cloudflare 会拦下 Python 默认的 User-Agent（Python-urllib，403 / error 1010），
+#    所以要自己报一个 User-Agent。
+# 2. Magpie 里 Command Code 配了备用（fallback）：它挂了或额度用完时，Magpie 会把请求转给 DeepSeek，
+#    用的是 DeepSeek 的余额。回答头里的 X-Magpie-Provider 写着实际是谁回答的，不是 Command Code 就立刻停下。
+PROVIDER = MODEL.split("/", 1)[0]
+USER_AGENT = "nvim-help-epub/1.0"
+
+
+class WrongProvider(Exception):
+    pass
+
+SYSTEM = """你是 Neovim 文档的翻译。用户给一个 JSON 对象，把每个值从英文翻成简体中文。
+规则：
+- 只翻译说明文字。下面这些原样保留，一个字符都不要改：|标签|（两条竖线包着的）、`代码`、{参数}、[可选参数]、<按键>（如 <CR> <C-W> <Esc>）、'选项名'、CTRL-X 这类按键、:命令、函数名、变量名（v:count、g:var、vim.fn）、文件路径、环境变量、版本号、例子里的文字
+- 专有名词 Nvim、Vim、Lua、Vimscript、LSP、treesitter、API、RPC、UI、TUI 不翻译
+- 按中文习惯写通顺的句子，不要逐词硬译。术语统一：buffer=缓冲区，window=窗口，tab page=标签页，register=寄存器，mapping=映射，option=选项，motion=移动命令，operator=操作符，text object=文本对象，autocommand=自动命令，event=事件，highlight=高亮，fold=折叠，quickfix 不翻译
+- 原文是标题就译成简短的标题；只有一个词也照样翻
+- 只输出一个 JSON 对象，键和输入完全相同，值是译文。不要输出任何别的文字"""
+
+# ---------------------------------------------------------------------------
+# 第 1 步：切块
+# ---------------------------------------------------------------------------
+
+TAG_RE = re.compile(r"(?<!\S)\*([^*\s]+)\*(?!\S)")  # *标签*：跳转目标，前后必须是空白
+REF_RE = re.compile(r"\|([^|\s]+)\|")  # |标签|：链接
+SEP_RE = re.compile(r"^\s*([=\-])\1{9,}\s*$")  # ===== / ----- 分隔线
+CODE_MARK = re.compile(r"(?:^|(?<=\s))>([a-z0-9]*)$")  # 行尾的 > 或 >lua：下面是代码块
+MODELINE = re.compile(r"^\s*vim?:.*:\s*$")  # 最后一行 vim:tw=78:ts=8:...
+LIST_MARK = re.compile(r"^(?:[-*+•]|\d+[.)])\s")
+
+
+def split_cells(raw):
+    """按 tab 或 3 个以上空格把一行切成几列。返回 [[显示列, 文字], ...]。
+    1~2 个空格算同一列（句号后面两个空格是 :help 的习惯写法）。"""
+    cells = []
+    for m in re.finditer(r"[^\t ]+(?: {1,2}[^\t ]+)*", raw):
+        cells.append([len(raw[: m.start()].expandtabs(8)), m.group()])
+    return cells
+
+
+def strip_marks(s):
+    """去掉 |引用|、`代码`、'选项'、{参数}、<按键>，剩下的才是要看的说明文字"""
+    s = REF_RE.sub(" ", s)
+    s = re.sub(r"`[^`]*`|'[A-Za-z]+'|\{[^}]*\}|<[^>\s]*>|\[[^\]]*\]", " ", s)
+    return s
+
+
+def refs_only(s):
+    """这一列只有 |引用|、*标签*、`代码`、'选项'，没有说明文字"""
+    s = REF_RE.sub("", s)
+    s = re.sub(r"`[^`]+`|'[A-Za-z_]+'", "", s)
+    return s.strip() == ""
+
+
+def looks_prose(s):
+    """像一句说明（要翻译），而不是命令、函数签名这类代码"""
+    t = strip_marks(s)
+    if re.match(r"^\s*[:'\"<{\[(@&.\\/]", s) or re.search(r"\w\(", s) or "CTRL-" in s:
+        return False
+    return len(re.findall(r"\b[A-Za-z][a-z]{2,}\b", t)) >= 2
+
+
+def cell_prose(s):
+    """表格最后一列（说明那一列）：里面有一个英文单词就翻。
+    说明常常以类型、默认值开头——(`string`) The base URL…、(default off)、[count] lines upward…——
+    这些开头不能当成「是代码」的依据。只有整格是一段没有空格的代码（vim.fn.foo、nvim_buf_get_lines()）才不翻"""
+    t = s.strip()
+    if " " not in t and re.search(r"[._()#:<>{}\[\]]", t):
+        return False
+    return re.search(r"\b[A-Za-z][a-z]{2,}\b", strip_marks(s)) is not None
+
+
+def worth(s):
+    return re.search(r"[A-Za-z]{3}", strip_marks(s)) is not None
+
+
+def is_caps_heading(s):
+    t = re.sub(r"\s+", " ", s).strip()
+    return len(t) >= 3 and re.search(r"[A-Z]{3}", t) and re.match(r"^[A-Z0-9][A-Z0-9 ,.'&()/:+?!-]*$", t) is not None
+
+
+def is_art(raw):
+    """字符画、方框：原样保留"""
+    return "+---" in raw or "---+" in raw or re.match(r"^\s*\|\s", raw) is not None or re.search(r"[│┌┐└┘├┤─]", raw)
+
+
+def clean(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+
+class Parser:
+    def __init__(self, name, lines):
+        self.name = name
+        self.lines = lines
+        self.blocks = []
+        self.anchors = []  # 还没挂到块上的 *标签*
+        self.para = None
+        self.table = None
+        self.art = None
+        self.heading_next = 0
+
+    # -- 收尾 ---------------------------------------------------------------
+    def take_anchors(self):
+        a, self.anchors = self.anchors, []
+        return a
+
+    def flush(self):
+        if self.para:
+            p = self.para
+            self.blocks.append({"t": "p", "indent": p["indent"], "text": clean(" ".join(p["lines"])), "anchors": p["anchors"], "refs": p.get("refs", [])})
+            self.para = None
+        if self.table:
+            self.blocks.append({"t": "table", "indent": self.table["indent"], "rows": self.table["rows"], "anchors": self.table["anchors"]})
+            self.table = None
+        if self.art:
+            self.blocks.append({"t": "pre", "lines": self.art})
+            self.art = None
+
+    def add(self, block):
+        self.flush()
+        block.setdefault("anchors", [])
+        block["anchors"] = self.take_anchors() + block["anchors"]
+        self.blocks.append(block)
+
+    # -- 主循环 -------------------------------------------------------------
+    def run(self):
+        code = None
+        lines = self.lines
+        for idx, raw in enumerate(lines):
+            raw = raw.rstrip()
+            if idx == 0 and TAG_RE.search(raw):
+                self.anchors += TAG_RE.findall(raw)  # 第一行 *api.txt*  Nvim
+                continue
+            if MODELINE.match(raw) and idx >= len(lines) - 3:
+                continue
+            if code is not None:
+                # 代码块：遇到以 < 开头的行、或者顶格的非空行就结束
+                rest = raw[1:]
+                if raw.startswith("<") and rest.strip() and rest[0].isspace() and not looks_prose(rest):
+                    # "<\t\t1.456  >vim"：上一段代码的运行结果（缩进），后面可能紧接着又是代码
+                    m = CODE_MARK.search(rest)
+                    code.append(rest[: m.start()].rstrip() if m else rest)
+                    if not m:
+                        self.end_code(code)
+                        code = None
+                    continue
+                if raw.startswith("<"):
+                    self.end_code(code)
+                    code = None
+                    raw = raw[1:]
+                    if not raw.strip():
+                        continue
+                elif raw.strip() and not raw[0].isspace():
+                    self.end_code(code)
+                    code = None
+                else:
+                    code.append(raw)
+                    continue
+            m = CODE_MARK.search(raw)
+            enter = False
+            if m:
+                raw = raw[: m.start()].rstrip()
+                enter = True
+            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
+            self.line(raw, nxt)
+            if enter:
+                self.flush()
+                code = []
+        if code is not None:
+            self.end_code(code)
+        self.flush()
+        if self.anchors:
+            self.blocks.append({"t": "anchors", "anchors": self.take_anchors()})
+        return self.blocks
+
+    def end_code(self, code):
+        while code and not code[-1].strip():
+            code.pop()
+        while code and not code[0].strip():
+            code.pop(0)
+        if not code:
+            return
+        exp = [c.expandtabs(8) for c in code]
+        ind = min(len(c) - len(c.lstrip()) for c in exp if c.strip())
+        self.add({"t": "pre", "lines": [c[ind:] for c in exp]})
+
+    def line(self, raw, nxt):
+        if not raw.strip():
+            self.flush()
+            return
+        if SEP_RE.match(raw):
+            self.flush()
+            self.add({"t": "hr"})
+            self.heading_next = 2 if "=" in raw else 3
+            return
+        if is_art(raw):
+            if self.para or self.table:
+                self.flush()
+            self.art = (self.art or []) + [raw.expandtabs(8)]
+            return
+        if self.art:
+            self.flush()
+
+        tags = TAG_RE.findall(raw)
+        body = TAG_RE.sub(lambda m: " " * len(m.group()), raw)  # 用空格占位，列不变
+        cells = split_cells(body)
+        tail = []
+        while len(cells) > 1 and refs_only(cells[-1][1]):
+            tail.insert(0, cells.pop()[1])
+        if not cells:
+            # 只有 *标签* 的一行（右对齐放在段落上面）：标签挂到下一块上
+            self.flush()
+            self.anchors += tags
+            return
+        indent = cells[0][0]
+        heading_next, self.heading_next = self.heading_next, 0
+        text = " ".join(c[1] for c in cells)
+
+        # 行尾的 ~ ：小标题（列表的表头、Parameters: ~）
+        if text.endswith("~") and (text == "~" or text.endswith(" ~")):
+            t = text[:-1].strip()
+            if t and not re.match(r"^[-=]+$", t):
+                self.add({"t": "h", "level": 5, "text": t, "anchors": tags, "refs": tail})
+            return
+        if heading_next and (indent < 16 or tags):
+            self.add({"t": "h", "level": heading_next, "text": text, "anchors": tags, "refs": tail})
+            return
+        if indent == 0 and len(cells) == 1 and is_caps_heading(text) and not (self.para and self.para["indent"] == 0):
+            self.add({"t": "h", "level": 3, "text": text, "anchors": tags, "refs": tail})
+            return
+
+        if len(cells) == 1:
+            t = cells[0][1]
+            # 表格某一行的续行：缩进到最后一列那里
+            if self.table and not tags and indent >= self.table["last_col"] - 2:
+                row = self.table["rows"][-1]
+                if indent > self.table["last_col"] + 4:
+                    row["cells"].append(t)  # 说明另起一行、缩进得更深：|i_CTRL-R|  CTRL-R {register} 的下一行
+                    self.table["last_col"] = indent
+                else:
+                    row["cells"][-1] = row["cells"][-1] + " " + t
+                return
+            nxt_ind = len(nxt) - len(nxt.lstrip()) if nxt.strip() else -1
+            nxt_ind = len(nxt[:nxt_ind].expandtabs(8)) if nxt_ind >= 0 else -1
+            if not tags and not tail and not looks_prose(t) and nxt_ind >= indent + 16:
+                # 条目名单独一行，说明在下一行、缩进很深（index.txt 里 |i_CTRL-SHIFT-Q|  CTRL-SHIFT-Q {char}）
+                if self.para:
+                    self.flush()
+                if self.table and abs(self.table["indent"] - indent) > 2:
+                    self.flush()
+                if not self.table:
+                    self.table = {"indent": indent, "rows": [], "anchors": self.take_anchors()}
+                self.table["rows"].append({"cells": [t], "anchors": [], "refs": []})
+                self.table["last_col"] = indent
+                return
+            if tags and not looks_prose(t):
+                # 条目名：abs({expr})   *abs()*、CTRL-W s   *CTRL-W_s*
+                self.add({"t": "term", "indent": indent, "text": t, "anchors": tags, "refs": tail})
+                return
+            if tags and indent == 0 and len(t) < 50 and not t.endswith((".", ",", ":")):
+                self.add({"t": "h", "level": 4, "text": t, "anchors": tags, "refs": tail})
+                return
+            if tail:
+                # - Job control        |job-control|：说明 + 右边的引用，自己一段
+                self.add({"t": "p", "indent": indent, "text": clean(t), "anchors": tags, "refs": tail})
+                return
+            self.para_line(indent, t, tags)
+            return
+
+        # 好几列：条目表（-t {tag}     说明…）或者表格（index.txt）
+        if self.para:
+            self.flush()
+        if self.table and abs(self.table["indent"] - indent) > 2:
+            self.flush()
+        if not self.table:
+            self.table = {"indent": indent, "rows": [], "anchors": self.take_anchors()}
+        self.table["rows"].append({"cells": [c[1] for c in cells], "anchors": tags, "refs": tail})
+        self.table["last_col"] = cells[-1][0]
+
+    def para_line(self, indent, t, tags):
+        if self.table:
+            self.flush()
+        p = self.para
+        first_word = t.split()[0]
+        marker = LIST_MARK.match(t)
+        if p and not tags and not marker:
+            same = indent == p["indent"] or indent == p.get("item_col")
+            # 用户手册里段落第一行常常缩进几格，第二行起顶格
+            first_indented = len(p["lines"]) == 1 and 0 < p["indent"] <= 4 and indent == 0 and not p.get("item_col")
+            if first_indented:
+                same = True
+                p["indent"] = 0
+            prev = p["prev"]
+            wrapped = len(prev.expandtabs(8)) + 1 + len(first_word) > 70
+            continues = not re.search(r"[.:!?)]$", prev) and re.match(r"^[a-z(`'|{\"]", t)
+            # 续行比第一行多缩进几格，但句子明显没完（上一行没有句末标点、这一行小写开头）：
+            # - 1. No maximum recursion depth limit is applied to nested container
+            #      structures.
+            hanging = 0 < indent - p["indent"] <= 6 and continues
+            if (same and (wrapped or continues)) or hanging:
+                p["lines"].append(t)
+                p["prev"] = " " * indent + t
+                return
+        self.flush()
+        self.para = {"indent": indent, "lines": [t], "anchors": self.take_anchors() + tags, "prev": " " * indent + t}
+        if marker:
+            self.para["item_col"] = indent + len(marker.group())
+
+
+def parse_file(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().split("\n")
+    return Parser(os.path.basename(path), lines).run()
+
+
+def units_of(blocks):
+    """这些块里所有要翻译的文字"""
+    out = []
+    for b in blocks:
+        if b["t"] in ("p", "h") and worth(b["text"]):
+            out.append(b["text"])
+        elif b["t"] == "table":
+            for r in b["rows"]:
+                last = clean(r["cells"][-1])
+                if len(r["cells"]) > 1 and cell_prose(last):
+                    out.append(last)
+                for c in r["cells"][:-1]:
+                    if looks_prose(c):
+                        out.append(clean(c))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 第 2 步：翻译
+# ---------------------------------------------------------------------------
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+class Translator:
+    def __init__(self, jobs):
+        self.jobs = jobs
+        self.lock = threading.Lock()
+        self.cache = {}
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        if os.path.exists(CACHE):
+            with open(CACHE, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        d = json.loads(line)
+                        self.cache[d["k"]] = d["zh"]
+                    except Exception:
+                        pass
+        self.out = open(CACHE, "a", encoding="utf-8")
+        self.stop = None  # 发现请求被转给了别的提供商：所有线程都不再发请求
+
+    def get(self, text):
+        return self.cache.get(sha(text))
+
+    def save(self, text, zh):
+        k = sha(text)
+        with self.lock:
+            self.cache[k] = zh
+            self.out.write(json.dumps({"k": k, "zh": zh}, ensure_ascii=False) + "\n")
+            self.out.flush()
+
+    def call(self, payload):
+        body = {
+            "model": MODEL,
+            "instructions": SYSTEM,
+            "input": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            "reasoning": {"effort": "none"},
+        }
+        req = urllib.request.Request(
+            MAGPIE,
+            data=json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {KEY}", "Content-Type": "application/json", "User-Agent": USER_AGENT},
+        )
+        if self.stop:
+            raise WrongProvider(self.stop)
+        with urllib.request.urlopen(req, timeout=300) as r:
+            served = r.headers.get("X-Magpie-Provider")
+            data = json.loads(r.read())
+        if served != PROVIDER:
+            self.stop = f"Magpie 把请求转给了 {served}（不是 {PROVIDER}），已停止，这一批的译文不要"
+            raise WrongProvider(self.stop)
+        if data.get("error"):
+            raise RuntimeError(str(data["error"])[:300])
+        text = "".join(
+            c.get("text", "")
+            for o in data.get("output") or []
+            if o.get("type") == "message"
+            for c in o.get("content") or []
+            if c.get("type") == "output_text"
+        )
+        text = re.sub(r"^\s*```\w*\s*|\s*```\s*$", "", text)
+        obj = json.loads(text)
+        if not isinstance(obj, dict):
+            raise ValueError("不是 JSON 对象")
+        return obj
+
+    def batch(self, texts):
+        """翻译一批，返回没翻成的那些"""
+        payload = {str(i + 1): t for i, t in enumerate(texts)}
+        obj = self.call(payload)
+        missing = []
+        for i, t in enumerate(texts):
+            zh = obj.get(str(i + 1))
+            if isinstance(zh, str) and zh.strip():
+                self.save(t, zh.strip())
+            else:
+                missing.append(t)
+        return missing
+
+    def work(self, texts):
+        """一批：失败重试；重试还不行就拆成一段一段地翻"""
+        for attempt in range(3):
+            try:
+                texts = self.batch(texts)
+                if not texts:
+                    return 0
+            except WrongProvider:
+                return len(texts)
+            except Exception as e:
+                self.last_err = f"{type(e).__name__}: {e}"[:200]
+                if self.stop:
+                    return len(texts)
+                time.sleep(2 + attempt * 3)
+        if len(texts) > 1:
+            return sum(self.work([t]) for t in texts)
+        return len(texts)
+
+    def run(self, units):
+        todo, seen = [], set()
+        for u in units:
+            k = sha(u)
+            if k not in self.cache and k not in seen:
+                seen.add(k)
+                todo.append(u)
+        total = len(todo)
+        log(f"要翻译 {total} 段（已有缓存 {len(set(map(sha, units))) - total} 段），并发 {self.jobs}")
+        if not total:
+            return 0
+        batches, cur, size = [], [], 0
+        for u in todo:
+            if cur and (size + len(u) > 2400 or len(cur) >= 16):
+                batches.append(cur)
+                cur, size = [], 0
+            cur.append(u)
+            size += len(u)
+        if cur:
+            batches.append(cur)
+
+        self.last_err = None
+        failed, done_units, start = 0, 0, time.time()
+        last_log = 0
+        with cf.ThreadPoolExecutor(self.jobs) as ex:
+            futs = {ex.submit(self.work, b): len(b) for b in batches}
+            for f in cf.as_completed(futs):
+                failed += f.result()
+                done_units += futs[f]
+                if time.time() - last_log > 15 or done_units == total:
+                    last_log = time.time()
+                    el = time.time() - start
+                    eta = el / done_units * (total - done_units)
+                    log(f"  {done_units}/{total} 段  失败 {failed}  已用 {el / 60:.1f} 分钟  还剩约 {eta / 60:.1f} 分钟")
+        if self.stop:
+            log(self.stop)
+            sys.exit(2)
+        if failed:
+            log(f"有 {failed} 段没翻成（最后一个错误：{self.last_err}），再跑一次会只补这些")
+        return failed
+
+
+# ---------------------------------------------------------------------------
+# 第 3 步：生成 EPUB
+# ---------------------------------------------------------------------------
+
+
+def anchor_id(tag):
+    return "k" + hashlib.md5(tag.encode()).hexdigest()[:12]
+
+
+class Book:
+    def __init__(self, doc_dir, files, tr):
+        self.tr = tr
+        self.files = files  # [(文件名, blocks)]
+        self.chap = {name: f"c{i:03d}.xhtml" for i, (name, _) in enumerate(files)}
+        self.tag_file = {}
+        with open(os.path.join(doc_dir, "tags"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.split("\t")
+                if len(p) >= 2:
+                    self.tag_file[p[0]] = p[1]
+        # 每章实际放了哪些锚点：链接到没放出来的标签时，就只跳到那一章的开头
+        self.emitted = {}
+        for name, blocks in files:
+            s = self.emitted.setdefault(name, set(name and [name]))
+            for b in blocks:
+                s.update(b.get("anchors", []))
+                for r in b.get("rows", []):
+                    s.update(r.get("anchors", []))
+
+    def zh(self, text):
+        z = self.tr.get(clean(text)) if self.tr else None
+        return z if z else text
+
+    def link(self, tag):
+        f = self.tag_file.get(tag)
+        if not f or f not in self.chap:
+            return None
+        href = self.chap[f]
+        if tag in self.emitted.get(f, ()):
+            href += "#" + anchor_id(tag)
+        return href
+
+    def inline(self, text):
+        """译文 → XHTML：|标签| 变链接，`代码` 和 'option' 用等宽字体"""
+        out, pos = [], 0
+        for m in re.finditer(r"\|([^|\s]+)\||`([^`\n]+)`|'([a-z][a-z0-9]+)'", text):
+            out.append(html.escape(text[pos : m.start()], quote=False))
+            pos = m.end()
+            if m.group(1):
+                href = self.link(m.group(1))
+                t = html.escape(m.group(1), quote=False)
+                out.append(f'<a class="l" href="{href}">{t}</a>' if href else f"<code>{t}</code>")
+            elif m.group(2):
+                out.append(f"<code>{html.escape(m.group(2), quote=False)}</code>")
+            else:
+                tag = f"'{m.group(3)}'"
+                href = self.link(tag)
+                t = html.escape(tag, quote=False)
+                out.append(f'<a class="l" href="{href}">{t}</a>' if href else t)
+        out.append(html.escape(text[pos:], quote=False))
+        return "".join(out)
+
+    def anchors(self, tags, seen):
+        s = ""
+        for t in tags:
+            i = anchor_id(t)
+            if i not in seen:
+                seen.add(i)
+                s += f'<a id="{i}"></a>'
+        return s
+
+    def refs(self, refs):
+        return "".join(" " + self.inline(r) for r in refs)
+
+    def chapter(self, name, blocks, title):
+        seen = set()
+        body = [f'<h1>{self.anchors([name], seen)}{html.escape(title, quote=False)}</h1>']
+        toc = []
+        for b in blocks:
+            t = b["t"]
+            a = self.anchors(b.get("anchors", []), seen)
+            lvl = lambda ind: min(4, (ind + 4) // 8)
+            if t == "hr":
+                body.append(f"<hr/>{a}" if a else "<hr/>")
+            elif t == "anchors":
+                body.append(f"<div>{a}</div>")
+            elif t == "h":
+                n = b["level"]
+                hid = f"h{len(toc)}"
+                text = self.inline(self.zh(b["text"])) + self.refs(b.get("refs", []))
+                body.append(f'<h{n} id="{hid}">{a}{text}</h{n}>')
+                if n == 2:
+                    toc.append((hid, self.zh(b["text"])))
+            elif t == "p":
+                body.append(f'<p class="i{lvl(b["indent"])}">{a}{self.inline(self.zh(b["text"]))}{self.refs(b.get("refs", []))}</p>')
+            elif t == "term":
+                body.append(f'<p class="term i{lvl(b["indent"])}">{a}<code>{self.inline(b["text"])}</code>{self.refs(b.get("refs", []))}</p>')
+            elif t == "pre":
+                body.append(f"{a}<pre>" + html.escape("\n".join(b["lines"]), quote=False) + "</pre>")
+            elif t == "table":
+                body.append(self.table(b, a, seen, lvl(b["indent"])))
+        return body, toc
+
+    def cell(self, c, translate):
+        c = clean(c)
+        return self.inline(self.zh(c) if translate and cell_prose(c) else c)
+
+    def table(self, b, a, seen, level):
+        """条目表 / 索引表：每行写成「条目名　说明」。Kindle 屏幕窄，不用并排的表格列"""
+        out = [a] if a else []
+        for r in b["rows"]:
+            ra = self.anchors(r["anchors"], seen)
+            cells = r["cells"]
+            if len(cells) == 1:
+                out.append(f'<p class="i{level}">{ra}{self.cell(cells[0], True)}{self.refs(r["refs"])}</p>')
+                continue
+            terms = []
+            for c in cells[:-1]:
+                t = self.cell(c, looks_prose(c))
+                terms.append(t if "<" in t or looks_prose(c) else f"<code>{t}</code>")
+            term = "\u2002".join(terms)
+            desc = self.cell(cells[-1], True) + self.refs(r["refs"])
+            if sum(len(clean(c)) for c in cells[:-1]) <= 28:
+                # 条目名短：和说明放在同一行（- news　自上一版本以来的更新）
+                out.append(f'<p class="row i{level}">{ra}<b>{term}</b>\u3000{desc}</p>')
+            else:
+                out.append(f'<p class="dt i{level}">{ra}{term}</p>')
+                out.append(f'<p class="dd i{min(4, level + 1)}">{desc}</p>')
+        return "\n".join(out)
+
+
+CSS = """
+body { font-family: serif; line-height: 1.55; }
+h1 { font-size: 1.5em; margin: 0 0 1em 0; page-break-before: always; }
+h2 { font-size: 1.3em; margin: 1.4em 0 0.6em 0; }
+h3 { font-size: 1.12em; margin: 1.2em 0 0.4em 0; }
+h4 { font-size: 1em; margin: 1em 0 0.3em 0; }
+h5 { font-size: 0.95em; margin: 0.8em 0 0.2em 0; }
+p { margin: 0.35em 0; text-indent: 0; }
+hr { border: 0; border-top: 1px solid #999; margin: 1.2em 0; }
+code, pre { font-family: monospace; }
+code { font-size: 0.9em; background-color: #e8e8e8; color: #000; padding: 0 0.15em; }
+pre { font-size: 0.78em; line-height: 1.3; white-space: pre-wrap; word-wrap: break-word;
+      border-left: 3px solid #888; padding: 0.3em 0 0.3em 0.6em; margin: 0.5em 0 0.5em 1em; background-color: #f0f0f0; }
+p.term, p.dt { font-weight: bold; margin-top: 0.9em; }
+p.dd { margin-top: 0.1em; }
+p.row { margin: 0.25em 0; }
+table { border-collapse: collapse; font-size: 0.85em; margin: 0.5em 0; }
+td { border-bottom: 1px solid #ccc; padding: 0.15em 0.4em; vertical-align: top; }
+/* Kindle Scribe 是黑白屏，蓝色的链接看不出来：链接用深一点的灰底，`代码` 用浅灰底 */
+/* 只给链接（class="l"）加底色；<a id> 这种空的跳转目标不加，不然会多出一个个小灰块 */
+a { text-decoration: none; color: #000; }
+a.l { background-color: #c8c8c8; padding: 0 0.15em; }
+a.l code { background-color: transparent; padding: 0; }
+.i1 { margin-left: 1.5em; } .i2 { margin-left: 3em; } .i3 { margin-left: 4em; } .i4 { margin-left: 5em; }
+"""
+
+
+def xhtml(title, body):
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="zh-CN" xml:lang="zh-CN">\n'
+        f'<head><meta charset="utf-8"/><title>{html.escape(title)}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>\n'
+        f"<body>\n{body}\n</body></html>\n"
+    )
+
+
+def write_epub(path, book, titles, version):
+    book_id = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, f"nvim-help-zh-{version}"))
+    name = f"Neovim {version} 中文文档"
+    today = datetime.date.today().isoformat()
+    items, navs = [], []
+
+    title_page = xhtml(
+        name,
+        f'<div style="text-align:center;margin-top:30%"><h1 style="page-break-before:avoid">Neovim 中文文档</h1>'
+        f"<p>Neovim {version} 全部 :help 文档</p><p>机器翻译（{MODEL}）· {today}</p>"
+        f'<p style="font-size:0.8em;margin-top:3em"><a class="l">深灰底</a>的是链接，点一下跳到对应的位置；<code>浅灰底</code>的是代码、命令名，保留原文。</p></div>',
+    )
+    items.append(("title.xhtml", title_page))
+
+    for name_, blocks in book.files:
+        body, toc = book.chapter(name_, blocks, titles[name_])
+        fn = book.chap[name_]
+        items.append((fn, xhtml(titles[name_], "\n".join(body))))
+        navs.append((fn, titles[name_], toc))
+
+    nav_lis = []
+    for fn, t, toc in navs:
+        sub = ""
+        if toc:
+            sub = "<ol>" + "".join(f'<li><a href="{fn}#{h}">{html.escape(x)}</a></li>' for h, x in toc) + "</ol>"
+        nav_lis.append(f'<li><a href="{fn}">{html.escape(t)}</a>{sub}</li>')
+    nav = xhtml("目录", '<nav epub:type="toc" id="toc"><h1>目录</h1><ol>' + "\n".join(nav_lis) + "</ol></nav>")
+
+    np, ncx_points = 0, []
+    for fn, t, toc in navs:
+        np += 1
+        sub = ""
+        for h, x in toc:
+            np += 1
+            sub += f'<navPoint id="n{np}" playOrder="{np}"><navLabel><text>{html.escape(x)}</text></navLabel><content src="{fn}#{h}"/></navPoint>'
+        ncx_points.append(f'<navPoint id="n{np}x" playOrder="{np}"><navLabel><text>{html.escape(t)}</text></navLabel><content src="{fn}"/>{sub}</navPoint>')
+    # playOrder 要按出现顺序递增：上面父节点的编号算错了，重新按顺序编一次
+    ncx_body = "\n".join(ncx_points)
+    counter = iter(range(1, 10**7))
+    ncx_body = re.sub(r'playOrder="\d+"', lambda m: f'playOrder="{next(counter)}"', ncx_body)
+    ncx = (
+        '<?xml version="1.0" encoding="utf-8"?>\n<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+        f'<head><meta name="dtb:uid" content="{book_id}"/></head><docTitle><text>{html.escape(name)}</text></docTitle>'
+        f"<navMap>{ncx_body}</navMap></ncx>"
+    )
+
+    manifest = ['<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+                '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+                '<item id="css" href="style.css" media-type="text/css"/>']
+    spine = []
+    for i, (fn, _) in enumerate(items):
+        manifest.append(f'<item id="x{i}" href="{fn}" media-type="application/xhtml+xml"/>')
+        spine.append(f'<itemref idref="x{i}"/>')
+    opf = (
+        '<?xml version="1.0" encoding="utf-8"?>\n<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bid" xml:lang="zh-CN">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        f'<dc:identifier id="bid">{book_id}</dc:identifier><dc:title>{html.escape(name)}</dc:title>'
+        "<dc:language>zh-CN</dc:language><dc:creator>Neovim 项目（机器翻译）</dc:creator>"
+        f'<meta property="dcterms:modified">{datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}</meta>'
+        f"</metadata><manifest>{''.join(manifest)}</manifest>"
+        f'<spine toc="ncx">{"".join(spine)}</spine></package>'
+    )
+    container = (
+        '<?xml version="1.0"?>\n<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+    )
+
+    tmp = path + ".tmp"
+    with zipfile.ZipFile(tmp, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", container, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/content.opf", opf, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/nav.xhtml", nav, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/toc.ncx", ncx, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/style.css", CSS, compress_type=zipfile.ZIP_DEFLATED)
+        for fn, content in items:
+            z.writestr("OEBPS/" + fn, content, compress_type=zipfile.ZIP_DEFLATED)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def nvim_info():
+    out = subprocess.run(
+        ["nvim", "--clean", "--headless", "+lua io.write(vim.env.VIMRUNTIME .. '\\n' .. tostring(vim.version()))", "+qa"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip().splitlines()
+    return os.path.join(out[0], "doc"), out[1]
+
+
+def book_order(doc_dir):
+    """章节顺序：help.txt 目录里出现的顺序；用户手册 usr_toc 后面紧跟 usr_01..usr_45；其余按名字排在最后"""
+    all_files = sorted(f for f in os.listdir(doc_dir) if f.endswith(".txt"))
+    tag_file = {}
+    with open(os.path.join(doc_dir, "tags"), encoding="utf-8", errors="replace") as f:
+        for line in f:
+            p = line.split("\t")
+            if len(p) >= 2:
+                tag_file[p[0]] = p[1]
+    order, desc = ["help.txt"], {}
+    usr = [f for f in all_files if f.startswith("usr_") and f != "usr_toc.txt"]
+
+    def add(f):
+        if f in all_files and f not in order:
+            order.append(f)
+            if f == "usr_toc.txt":
+                for u in usr:
+                    add(u)
+
+    for path in ("help.txt", "usr_toc.txt"):
+        with open(os.path.join(doc_dir, path), encoding="utf-8") as f:
+            for line in f:
+                for m in REF_RE.finditer(line):
+                    fname = tag_file.get(m.group(1))
+                    rest = clean(TAG_RE.sub("", line[m.end():]))
+                    if fname and fname not in desc and rest and line.lstrip().startswith(("-", "|")) and worth(rest):
+                        desc[fname] = rest
+                    if path == "help.txt" and fname:
+                        add(fname)
+    for f in all_files:
+        add(f)
+    return order, desc
+
+
+def main():
+    ap = argparse.ArgumentParser(description="把 Neovim 的 :help 文档翻成中文 EPUB")
+    ap.add_argument("-o", "--output", default=None)
+    ap.add_argument("--files", nargs="*")
+    ap.add_argument("--dump")
+    ap.add_argument("--no-translate", action="store_true")
+    ap.add_argument("-j", "--jobs", type=int, default=32)
+    args = ap.parse_args()
+
+    doc_dir, version = nvim_info()
+    if args.dump:
+        for b in parse_file(os.path.join(doc_dir, args.dump)):
+            print(json.dumps(b, ensure_ascii=False))
+        return
+
+    order, desc = book_order(doc_dir)
+    if args.files:
+        order = [f for f in order if f in args.files]
+    files = [(f, parse_file(os.path.join(doc_dir, f))) for f in order]
+    units = [u for _, blocks in files for u in units_of(blocks)]
+    units += [desc[f] for f in order if f in desc]
+    log(f"Neovim {version}：{len(files)} 个文件，{len(units)} 段文字（去重后 {len(set(units))}）")
+
+    tr = Translator(args.jobs)
+    failed = 0
+    if not args.no_translate:
+        failed = tr.run(units)
+
+    titles = {}
+    for f in order:
+        d = desc.get(f)
+        titles[f] = (f"{f[:-4]}：{tr.get(d) or d}" if d else f[:-4]).replace("`", "")
+    out = os.path.expanduser(args.output or f"~/Downloads/Neovim-{version}-中文文档.epub")
+    write_epub(out, Book(doc_dir, files, tr), titles, version)
+    missing = sum(1 for u in set(units) if not tr.get(u))
+    log(f"写好了：{out}（{os.path.getsize(out) / 1e6:.1f} MB），没有译文的段：{missing}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

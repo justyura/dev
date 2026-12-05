@@ -9,10 +9,10 @@
 
 ```
 env/.config/<程序>/         nvim、tmux、tmux-sessionizer 的配置
-                            （仅 macOS：scripts、ghostty、karabiner、sketchybar、skhd、yabai）
+                            （仅 macOS：scripts、ghostty、karabiner、skhd、yabai）
 env/.local/bin/             自己的命令：tmux-sessionizer、go2pdf
 env/.zshrc .zshenv .zprofile
-runs/                       安装脚本，每个负责一件事：brew（macOS）、pacman（Arch）、things（macOS）
+runs/                       安装脚本，每个负责一件事：brew（macOS）、pacman（Arch）、things（macOS）、yabai-sudoers（macOS：升级 yabai 后再跑一次）
 dev-env                     把 env/ 复制到家目录
 run                         依次执行 runs/ 里的脚本
 ```
@@ -20,7 +20,7 @@ run                         依次执行 runs/ 里的脚本
 ## 用法
 
 ```bash
-./dev-env --dry   # 预览会改动哪些文件
+./dev-env --dry   # 预览：逐个列出会改（改）、新增（新）、删掉（删）的文件
 ./dev-env         # 应用配置
 ./run --dry       # 预览会安装什么
 ./run brew        # 只执行名字里带 brew 的脚本
