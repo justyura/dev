@@ -39,7 +39,7 @@ To sync another machine: `git push` here, then `git pull && ./dev-env` there.
 ### Profiles
 
 - `desktop` manages everything. This is the Mac.
-- `server` manages only nvim, tmux, tmux-sessionizer and `~/.local/bin`, and leaves zsh and the desktop setup alone. Used on the Arch box and the mini.
+- `server` manages nvim, tmux, tmux-sessionizer, zsh and `~/.local/bin`, and leaves the desktop setup alone. Used on the Arch box and the mini.
 
 Set the profile per machine in `~/.config/dev-env.local`, e.g. `DEV_PROFILE=server`. Without it, macOS defaults to `desktop` and Linux to `server`.
 

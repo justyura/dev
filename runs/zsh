@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# zsh 插件和 fzf：从 GitHub 拉，放在 ~/.local/share/zsh。所有系统路径都一样，.zshrc 不用分系统。
+# 再跑一次就是更新到最新。
+set -euo pipefail
+dir=~/.local/share/zsh
+mkdir -p "$dir" ~/.local/bin
+
+# get 仓库：第一次克隆，以后拉最新
+get() {
+    local name=${1#*/}
+    if [[ -d $dir/$name ]]; then
+        git -C "$dir/$name" pull -q
+    else
+        git clone -q --depth 1 "https://github.com/$1.git" "$dir/$name"
+    fi
+    echo "$name 好了"
+}
+
+get zsh-users/zsh-autosuggestions
+get zsh-users/zsh-syntax-highlighting
+get zsh-users/zsh-completions
+get junegunn/fzf
+
+# fzf 的 install --bin 会下载官方编好的程序到 fzf/bin/，再链接到 ~/.local/bin
+"$dir/fzf/install" --bin >/dev/null
+ln -sf "$dir/fzf/bin/fzf" ~/.local/bin/fzf

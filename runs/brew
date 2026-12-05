@@ -6,26 +6,23 @@ cfg=${XDG_CONFIG_HOME:-$HOME/.config}/dev-env.local
 [[ -f $cfg ]] && source "$cfg"
 DEV_PROFILE=${DEV_PROFILE:-desktop}
 
-brew bundle --file=- <<'BREW'
+# --no-upgrade：只装缺的，不升级已经装好的（想升级自己 brew upgrade）
+brew bundle --no-upgrade --file=- <<'BREW'
 brew "git"
-brew "neovim"
 brew "tmux"
-brew "fzf"
 brew "ripgrep"
-brew "tree-sitter"
 brew "jq"
-brew "zsh-autosuggestions"
-brew "zsh-syntax-highlighting"
-brew "zsh-completions"
 BREW
-# brew 的 share 目录默认组可写，zsh 认为不安全，会拒绝加载里面的补全（zsh-completions 的安装说明里就是这么修的）
-chmod go-w "$(brew --prefix)/share"
 
 [[ $DEV_PROFILE == desktop ]] || exit 0
-brew bundle --file=- <<'BREW'
-tap "koekeishiya/formulae"
-brew "yabai"
-brew "skhd"
+# 新版 brew 默认不信任第三方源，要先声明信任才肯安装。这是 yabai 作者的官方源
+brew tap asmvik/formulae
+brew trust asmvik/formulae
+brew bundle --no-upgrade --file=- <<'BREW'
+# yabai/skhd 的作者 GitHub 账号叫 asmvik（以前叫 koekeishiya）。写全名，免得 brew 在多个源里分不清
+tap "asmvik/formulae"
+brew "asmvik/formulae/yabai"
+brew "asmvik/formulae/skhd"
 brew "choose-gui"
 brew "displayplacer"
 cask "ghostty"

@@ -39,7 +39,7 @@ run                         依次执行 runs/ 里的脚本
 ### 两种模式
 
 - `desktop`：管理全部内容，用在这台 Mac 上。
-- `server`：只管 nvim、tmux、tmux-sessionizer 和 `~/.local/bin`，不动 zsh 和桌面相关的配置，用在 Arch 和 mini 上。
+- `server`：管 nvim、tmux、tmux-sessionizer、zsh 和 `~/.local/bin`，不动桌面相关的配置，用在 Arch 和 mini 上。
 
 每台机器在 `~/.config/dev-env.local` 里设置模式，比如 `DEV_PROFILE=server`。没有设置时，macOS 默认 `desktop`，Linux 默认 `server`。
 
