@@ -21,12 +21,11 @@ fi
 if [[ $(~/.local/bin/nvim --version 2>/dev/null | head -1) == "NVIM $nvim_version" ]]; then
     echo "neovim $nvim_version 已经装好"
 else
+    # 只下载这一个版本的代码（--depth 1），不要几十年的提交历史：十几 MB，而不是几百 MB
     src=~/.local/src/neovim
-    [[ -d $src ]] || git clone https://github.com/neovim/neovim.git "$src"
+    rm -rf "$src"
+    git clone --depth 1 --branch "$nvim_version" https://github.com/neovim/neovim.git "$src"
     cd "$src"
-    git fetch --tags --force
-    git checkout "$nvim_version"
-    make distclean
     make CMAKE_BUILD_TYPE=Release CMAKE_INSTALL_PREFIX="$HOME/.local"
     make install
 fi
