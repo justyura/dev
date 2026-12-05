@@ -27,18 +27,43 @@ fi
 # 所有机器都管的目录
 COMMON_CONFIG=(nvim tmux tmux-sessionizer)
 # 只有 desktop 才管：Mac 桌面这一套，以及 zsh
-DESKTOP_CONFIG=(scripts ghostty karabiner sketchybar skhd yabai)
+DESKTOP_CONFIG=(scripts ghostty karabiner skhd yabai)
 DESKTOP_HOME_FILES=(.zshrc .zshenv .zprofile)
 
 dry=0
 [[ ${1:-} == "--dry" ]] && dry=1
 
-log() {
-    if [[ $dry == 1 ]]; then echo "[DRY_RUN]: $*"; else echo "$*"; fi
+# 输出只列有变化的东西，用背景色标出来：改（黄）、新（绿）、删（红）。没变化的一行都不打印。
+# 输出不是终端（比如重定向到文件）或设了 NO_COLOR 时不用颜色。
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+    C_MOD=$'\e[30;43m' C_NEW=$'\e[30;42m' C_DEL=$'\e[97;41m'
+    C_HEAD=$'\e[1m' C_DIM=$'\e[2m' C_OFF=$'\e[0m'
+else
+    C_MOD="" C_NEW="" C_DEL="" C_HEAD="" C_DIM="" C_OFF=""
+fi
+
+# 「改 路径」→ 带底色的标签 + 路径
+show() {
+    local kind=${1%% *} path=${1#* } color
+    case $kind in
+        改) color=$C_MOD ;;
+        新) color=$C_NEW ;;
+        删) color=$C_DEL ;;
+    esac
+    echo "    ${color} ${kind} ${C_OFF} $path"
 }
 
+# 一个分组（~/.config/nvim、~/.local/bin、~/）第一次出现变化时才打印它的标题
+heading() {
+    [[ $current_heading == "$1" ]] && return
+    current_heading=$1
+    echo "${C_HEAD}$1${C_OFF}"
+}
+current_heading=""
+changed=""  # 有变化的名字，空格分隔：决定最后要不要重新加载、要不要提示 zsh
+
+# 真正执行；--dry 时什么都不做
 run() {
-    log "    $*"
     [[ $dry == 1 ]] || "$@"
 }
 
@@ -51,41 +76,98 @@ managed() {
     return 1
 }
 
-log "env: $DEV_ENV  ($OS, profile=$DEV_PROFILE)"
+# 比较仓库里的目录 $1 和家目录里的 $2，把有变化的文件写进 $changes，一行一个：
+#   改 路径    两边都有，内容不同
+#   新 路径    仓库里有，家目录里没有（会复制过去）
+#   删 路径    家目录里有，仓库里没有（会被删掉——直接在 ~/.config 里改的东西就是这样丢的）
+# 有变化返回 0，完全一样返回 1。
+dir_changes() {
+    local src=$1 dst=$2 f
+    changes=""
+    if [[ ! -d $dst ]]; then
+        changes="新 （整个目录）"
+        return 0
+    fi
+    local src_list dst_list
+    src_list=$(cd "$src" && find . -type f | sed 's|^\./||' | sort)
+    dst_list=$(cd "$dst" && find . -type f | sed 's|^\./||' | sort)
+    while IFS= read -r f; do
+        [[ -n $f ]] || continue
+        if [[ ! -f $dst/$f ]]; then
+            changes+="新 $f"$'\n'
+        elif ! cmp -s "$src/$f" "$dst/$f"; then
+            changes+="改 $f"$'\n'
+        fi
+    done <<< "$src_list"
+    while IFS= read -r f; do
+        [[ -n $f && ! -f $src/$f ]] && changes+="删 $f"$'\n'
+    done <<< "$dst_list"
+    changes=${changes%$'\n'}
+    [[ -n $changes ]]
+}
 
-log "~/.config:"
+# 单个文件：一样就什么都不说；不一样才复制，并标出是「新」还是「改」
+copy_file() {
+    local src=$1 dst=$2 group=$3
+    if [[ -f $dst ]] && cmp -s "$src" "$dst"; then
+        return
+    fi
+    heading "$group"
+    if [[ -f $dst ]]; then show "改 $(basename "$dst")"; else show "新 $(basename "$dst")"; fi
+    changed+=" $(basename "$dst")"
+    run cp "$src" "$dst"
+}
+
+[[ $dry == 1 ]] && echo "${C_DIM}预览（--dry）：下面列出的改动都还没执行${C_OFF}"
+
 for src in "$DEV_ENV"/env/.config/*/; do
     src=${src%/}
     name=$(basename "$src")
-    if ! managed "$name"; then
-        log "    skip $name ($DEV_PROFILE)"
-        continue
-    fi
+    managed "$name" || continue
+    dir_changes "$src" "$XDG_CONFIG_HOME/$name" || continue
+    heading "~/.config/$name"
+    while IFS= read -r line; do show "$line"; done <<< "$changes"
+    changed+=" $name"
     run rm -rf "${XDG_CONFIG_HOME:?}/$name"
     run cp -R "$src" "$XDG_CONFIG_HOME/$name"
 done
 
-log "~/.local/bin:"
 run mkdir -p "$HOME/.local/bin"
 for f in "$DEV_ENV"/env/.local/bin/*; do
     [[ -f $f ]] || continue
-    run cp "$f" "$HOME/.local/bin/$(basename "$f")"
+    copy_file "$f" "$HOME/.local/bin/$(basename "$f")" "~/.local/bin"
 done
 
-log "~/:"
 [[ $DEV_PROFILE == desktop ]] || DESKTOP_HOME_FILES=()
 for f in "${DESKTOP_HOME_FILES[@]}"; do
     [[ -f $DEV_ENV/env/$f ]] || continue
-    run cp "$DEV_ENV/env/$f" "$HOME/$f"
+    copy_file "$DEV_ENV/env/$f" "$HOME/$f" "~/"
 done
 
-# 让正在运行的程序读到新配置
-log "reload:"
-if command -v tmux >/dev/null && tmux info &>/dev/null; then
-    run tmux source-file "$XDG_CONFIG_HOME/tmux/tmux.conf"
+if [[ -z $changed ]]; then
+    echo "没有变化：家目录里的配置和仓库完全一样。"
+    exit 0
+fi
+
+# 让正在运行的程序读到新配置：只重新加载这次改到的
+has() { [[ " $changed " == *" $1 "* ]]; }
+reloaded=""
+if has tmux && command -v tmux >/dev/null && tmux info &>/dev/null; then
+    run tmux source-file "$XDG_CONFIG_HOME/tmux/tmux.conf" && reloaded+=" tmux"
 fi
 if [[ $DEV_PROFILE == desktop && $OS == Darwin ]]; then
-    command -v skhd >/dev/null && run skhd --reload
-    command -v sketchybar >/dev/null && run sketchybar --reload
+    has skhd && command -v skhd >/dev/null && run skhd --reload && reloaded+=" skhd"
 fi
-log "done. 新开的终端才会读到新的 zsh 配置（或者运行 exec zsh）。"
+
+echo
+if [[ $dry == 1 ]]; then
+    echo "${C_DIM}去掉 --dry 才会真的执行。${reloaded:+执行后会重新加载：${reloaded# }}${C_OFF}"
+else
+    echo "完成。${reloaded:+已重新加载：${reloaded# }。}"
+fi
+if has .zshrc || has .zshenv || has .zprofile; then
+    echo "zsh 配置变了：新开的终端才会读到（或者运行 exec zsh）。"
+fi
+if has nvim; then
+    echo "nvim 配置变了：已经开着的 nvim 要重启才会读到。"
+fi

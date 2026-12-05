@@ -9,10 +9,10 @@ Based on [ThePrimeagen/dev](https://github.com/ThePrimeagen/dev), adapted for bo
 
 ```
 env/.config/<app>/          config for nvim, tmux, tmux-sessionizer
-                            (macOS only: scripts, ghostty, karabiner, sketchybar, skhd, yabai)
+                            (macOS only: scripts, ghostty, karabiner, skhd, yabai)
 env/.local/bin/             my own commands: tmux-sessionizer, go2pdf
 env/.zshrc .zshenv .zprofile
-runs/                       install scripts, one per job: brew (macOS), pacman (Arch), things (macOS)
+runs/                       install scripts, one per job: brew (macOS), pacman (Arch), things (macOS), yabai-sudoers (macOS: re-run after upgrading yabai)
 dev-env                     copies env/ into the home directory
 run                         runs every script in runs/
 ```
@@ -20,7 +20,7 @@ run                         runs every script in runs/
 ## Usage
 
 ```bash
-./dev-env --dry   # preview what would change
+./dev-env --dry   # preview: lists each file that would be changed (改), added (新) or deleted (删)
 ./dev-env         # apply the config
 ./run --dry       # preview what would be installed
 ./run brew        # run only the scripts whose name contains "brew"
