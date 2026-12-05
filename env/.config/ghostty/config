@@ -3,14 +3,11 @@
 font-family = JetBrainsMono Nerd Font Mono
 font-size = 25
 
-window-padding-x = 12
-# 上 38、下 0：屏幕高 2394px，行高 61px（font-size 25），38 行后余 76px = 38pt，全放到上面，
-# 让 tmux 状态栏贴住屏幕底部。换字号或换显示器后要重算：上边距 = (屏幕高 - 行数×行高) / 2。
-# 字号用 ⌘= / ⌘- 调只是临时的，关掉 Ghostty 就回到这里的值。
-window-padding-y = 38,0
 # 边距涂成最靠边那一格的颜色：nvim 自己画的背景会一直铺到窗口边缘，不露出 Ghostty 的底色。
 window-padding-color = extend
 window-save-state = always
+# 不要标题栏和红绿灯：窗口由 yabai 平铺，标题栏只占地方。
+macos-titlebar-style = hidden
 
 # 让 Option 键在终端里作为 Alt（例如按词移动光标）。
 macos-option-as-alt = true

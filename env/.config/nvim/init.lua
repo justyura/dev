@@ -16,7 +16,6 @@ require("config.options")
 require("config.rime").setup() -- 在 blink 之后：要往 blink 上挂钩子
 require("config.explain").setup()
 require("config.translate_panel").setup()
-require("config.dict")
 
 vim.lsp.enable("lua_ls")
 vim.lsp.enable("gopls")

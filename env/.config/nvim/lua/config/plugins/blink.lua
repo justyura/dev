@@ -1,4 +1,4 @@
--- 补全菜单。LSP、路径、代码片段（friendly-snippets + 这个配置的 snippets/ 目录）、当前 buffer 里的词。
+-- 补全菜单。来源：LSP、路径、当前 buffer 里的词。不用代码片段（以后要用，就用 nvim 自带的 vim.snippet 自己写）。
 -- 以前 lazy.nvim 的 opts_extend = { "sources.default" } 是给「多个文件合并配置」用的，只有这一个文件，所以不需要。
 ---@module 'blink.cmp'
 ---@type blink.cmp.Config
@@ -52,12 +52,6 @@ local opts = {
   },
   signature = { enabled = true },
 
-  appearance = {
-    -- “Nerd Font Mono”使用“mono”（默认值），“Nerd Font”使用“normal”
-    -- 调整间距以确保图标对齐
-    nerd_font_variant = "mono",
-  },
-
   completion = {
     documentation = { auto_show = true },
     accept = {
@@ -66,10 +60,10 @@ local opts = {
   },
 
   sources = {
-    default = { "lsp", "path", "snippets", "buffer" },
+    default = { "lsp", "path", "buffer" },
     per_filetype = {
-      -- markdown 里只要 snippets 和 lsp（lsp 就是 rime-ls 的中文候选）
-      markdown = { "lsp", "snippets" },
+      -- markdown 里只要 lsp（就是 rime-ls 的中文候选）
+      markdown = { "lsp" },
     },
     providers = {
       lsp = {
