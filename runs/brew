@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# macOS：用 Homebrew 装开发工具；desktop 机器再加桌面这一套（yabai + skhd + sketchybar）。
+# macOS：用 Homebrew 装开发工具；desktop 机器再加桌面这一套（yabai + skhd）。
 [[ $(uname -s) == Darwin ]] || exit 0
 set -euo pipefail
 cfg=${XDG_CONFIG_HOME:-$HOME/.config}/dev-env.local
@@ -21,8 +21,6 @@ brew bundle --file=- <<'BREW'
 tap "koekeishiya/formulae"
 brew "yabai"
 brew "skhd"
-tap "FelixKratz/formulae"
-brew "sketchybar"
 brew "choose-gui"
 brew "displayplacer"
 cask "ghostty"
