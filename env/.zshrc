@@ -49,6 +49,9 @@ export PATH="/Applications/Surge.app/Contents/Applications:$PATH"
 
 # ── 别名 ──
 alias vim="nvim"
+# ls 显示颜色（文件夹、可执行文件等用不同颜色）：Mac 和 Linux 的 ls 开法不一样
+export CLICOLOR=1
+[ "$(uname)" = Linux ] && alias ls="ls --color=auto"
 alias ll="ls -lh"
 alias t="taskwarrior-tui"
 alias typora="open -a Typora"
