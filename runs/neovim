@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# neovim：从 GitHub 拉源码自己编译，装到 ~/.local（不用 sudo）。
+# 不用系统源：Debian 之类源里的 nvim 太老，这份配置要 0.12 以上。
+# 顺带装 tree-sitter 命令行（nvim-treesitter 用它编译语法解析器），也从 GitHub 下载。
+#
+# 换版本：改下面两个版本号，再跑 ./run neovim
+set -euo pipefail
+nvim_version=v0.12.2
+ts_version=v0.26.8
+
+# 1. 编译要用的工具（Mac 上 Xcode 命令行工具已经带了编译器）
+if command -v brew >/dev/null; then
+    brew install cmake ninja gettext
+elif command -v pacman >/dev/null; then
+    sudo pacman -S --needed base-devel cmake ninja curl unzip gettext git
+elif command -v apt-get >/dev/null; then
+    sudo apt-get install -y build-essential cmake ninja-build curl unzip gettext git
+fi
+
+# 2. neovim
+if [[ $(~/.local/bin/nvim --version 2>/dev/null | head -1) == "NVIM $nvim_version" ]]; then
+    echo "neovim $nvim_version 已经装好"
+else
+    src=~/.local/src/neovim
+    [[ -d $src ]] || git clone https://github.com/neovim/neovim.git "$src"
+    cd "$src"
+    git fetch --tags --force
+    git checkout "$nvim_version"
+    make distclean
+    make CMAKE_BUILD_TYPE=Release CMAKE_INSTALL_PREFIX="$HOME/.local"
+    make install
+fi
+
+# 3. tree-sitter 命令行：官方编好的程序，下载就能用
+if [[ $(~/.local/bin/tree-sitter --version 2>/dev/null) == "tree-sitter ${ts_version#v}"* ]]; then
+    echo "tree-sitter $ts_version 已经装好"
+else
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64)  file=tree-sitter-macos-arm64 ;;
+        Darwin-x86_64) file=tree-sitter-macos-x64 ;;
+        Linux-x86_64)  file=tree-sitter-linux-x64 ;;
+        Linux-aarch64) file=tree-sitter-linux-arm64 ;;
+    esac
+    mkdir -p ~/.local/bin
+    curl -fsSL "https://github.com/tree-sitter/tree-sitter/releases/download/$ts_version/$file.gz" | gunzip > ~/.local/bin/tree-sitter
+    chmod +x ~/.local/bin/tree-sitter
+fi

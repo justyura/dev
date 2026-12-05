@@ -1,4 +1,7 @@
-# zsh 配置。只用 zsh 自带的功能，加上最后 brew 装的三个插件。
+# zsh 配置。只用 zsh 自带的功能，加上最后三个插件。所有机器共用这一份。
+
+# 插件从 GitHub 拉到这里（见 runs/zsh），所有系统都一样
+plugins=~/.local/share/zsh
 
 # ── 历史 ──
 HISTFILE=~/.zsh_history
@@ -17,8 +20,8 @@ bindkey '^[[B' history-beginning-search-forward
 bindkey -s '^af' 'tmux-sessionizer\n'
 
 # ── 补全 ──
-# ~/.zfunc 放自己写的补全（比如 list 命令的）
-fpath=(~/.zfunc /opt/homebrew/share/zsh-completions $fpath)
+# ~/.zfunc 放自己写的补全（比如 list 命令的）；zsh-completions 是更多命令的补全
+fpath=(~/.zfunc $plugins/zsh-completions/src $fpath)
 autoload -Uz compinit
 compinit
 zstyle ':completion:*' menu select                   # Tab 后可以用方向键选
@@ -49,7 +52,8 @@ alias vim="nvim"
 alias ll="ls -lh"
 alias t="taskwarrior-tui"
 alias typora="open -a Typora"
-alias zathura="zathura --plugins-dir /opt/homebrew/lib/zathura"
+# brew 装的 zathura 找不到自己的插件，要指明位置；Arch 上不用
+[ "$(uname)" = Darwin ] && alias zathura="zathura --plugins-dir /opt/homebrew/lib/zathura"
 alias api='curl https://openrouter.ai/api/v1/credits -H "Authorization: Bearer $OPENROUTER_API_KEY"'
 alias deepl='curl https://api.deepl.com/v2/usage -H "Authorization: DeepL-Auth-Key $DEEPL_API_KEY" | jq'
 
@@ -74,7 +78,7 @@ pg() {
   tmux-sessionizer "$dir"
 }
 
-# ── 插件（brew 安装，见 runs/brew）──
+# ── 插件 ──
 source <(fzf --zsh)   # Ctrl-r 模糊搜历史，Ctrl-t 模糊选文件
-source /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh          # 灰字提示历史命令，按 → 接受
-source /opt/homebrew/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh  # 语法高亮，必须放在最后
+source $plugins/zsh-autosuggestions/zsh-autosuggestions.zsh          # 灰字提示历史命令，按 → 接受
+source $plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh  # 语法高亮，必须放在最后

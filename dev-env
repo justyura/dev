@@ -16,7 +16,7 @@ DEV_ENV=${DEV_ENV:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 OS=$(uname -s)
 
-# 机器模式：desktop（全部）或 server（只管 nvim/tmux/sessionizer 和 ~/.local/bin）。
+# 机器模式：desktop（全部）或 server（只管 nvim/tmux/sessionizer、zsh 和 ~/.local/bin）。
 # 每台机器在 ~/.config/dev-env.local 里写 DEV_PROFILE=server 之类（这个文件不进仓库，dev-env 不碰它）。
 # 没写时：macOS 默认 desktop，其他系统默认 server。
 [[ -f $XDG_CONFIG_HOME/dev-env.local ]] && source "$XDG_CONFIG_HOME/dev-env.local"
@@ -24,11 +24,11 @@ if [[ -z ${DEV_PROFILE:-} ]]; then
     if [[ $OS == Darwin ]]; then DEV_PROFILE=desktop; else DEV_PROFILE=server; fi
 fi
 
-# 所有机器都管的目录
+# 所有机器都管的目录，以及 zsh（.zshrc 里自己判断是 Mac 还是 Arch）
 COMMON_CONFIG=(nvim tmux tmux-sessionizer)
-# 只有 desktop 才管：Mac 桌面这一套，以及 zsh
+HOME_FILES=(.zshrc .zshenv .zprofile)
+# 只有 desktop 才管：Mac 桌面这一套
 DESKTOP_CONFIG=(scripts ghostty karabiner skhd yabai)
-DESKTOP_HOME_FILES=(.zshrc .zshenv .zprofile)
 
 dry=0
 [[ ${1:-} == "--dry" ]] && dry=1
@@ -120,6 +120,8 @@ copy_file() {
 
 [[ $dry == 1 ]] && echo "${C_DIM}预览（--dry）：下面列出的改动都还没执行${C_OFF}"
 
+# 全新的机器上 ~/.config 可能还不存在
+run mkdir -p "$XDG_CONFIG_HOME"
 for src in "$DEV_ENV"/env/.config/*/; do
     src=${src%/}
     name=$(basename "$src")
@@ -138,8 +140,7 @@ for f in "$DEV_ENV"/env/.local/bin/*; do
     copy_file "$f" "$HOME/.local/bin/$(basename "$f")" "~/.local/bin"
 done
 
-[[ $DEV_PROFILE == desktop ]] || DESKTOP_HOME_FILES=()
-for f in "${DESKTOP_HOME_FILES[@]}"; do
+for f in "${HOME_FILES[@]}"; do
     [[ -f $DEV_ENV/env/$f ]] || continue
     copy_file "$DEV_ENV/env/$f" "$HOME/$f" "~/"
 done

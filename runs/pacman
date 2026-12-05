@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Arch Linux：装命令行开发工具（需要 sudo 密码）。
+# Arch Linux：装基础命令行工具（需要 sudo 密码）。nvim、zsh 插件、fzf 不从这里装，见 runs/neovim 和 runs/zsh。
 command -v pacman >/dev/null || exit 0
 set -euo pipefail
-sudo pacman -S --needed git neovim tmux fzf ripgrep tree-sitter jq
+sudo pacman -S --needed git curl tmux ripgrep jq zsh
+
+# 默认 shell 改成 zsh（已经是就跳过；chsh 会问一次密码）
+[[ $SHELL == */zsh ]] || chsh -s /usr/bin/zsh
